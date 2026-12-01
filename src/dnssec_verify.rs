@@ -106,7 +106,8 @@ impl RrsigCore {
 /// `key_bytes` is the `DNSKEY` public key material (32 bytes for
 /// `Ed25519`). `signature_bytes` is the raw signature (64 bytes for
 /// `Ed25519`). `rrset_canonical` is the caller-provided concatenation of
-/// canonicalised `RR`s.
+/// canonicalised `RR`s. A key that is not a canonical point on the curve, or
+/// is of small order, verifies nothing.
 #[must_use]
 pub fn verify_rrsig(
     core: &RrsigCore,
@@ -133,7 +134,9 @@ fn verify_ed25519(
     }
     let mut key_arr = [0u8; 32];
     key_arr.copy_from_slice(key_bytes);
-    let pk = PublicKey(key_arr);
+    let Ok(pk) = PublicKey::from_bytes(&key_arr) else {
+        return false;
+    };
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(signature_bytes);
     let sig = Signature(sig_arr);
@@ -161,6 +164,22 @@ mod tests {
             signature_inception_unix: 1_700_000_000,
             key_tag: 0x1234,
             signer_name: b"\x07example\x03com\x00".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_small_order_key_verifies_nothing() {
+        // the identity point as the key with R = B, S = 1: S*B = R + k*A holds for
+        // every message, so a check without the small-order rule accepts it
+        let mut key = [0u8; 32];
+        key[0] = 1;
+        let mut sig = [0u8; 64];
+        sig[0] = 0x58;
+        sig[1..32].fill(0x66);
+        sig[32] = 1;
+        let core = sample_core();
+        for rrset in [&b""[..], b"one", b"another"] {
+            assert!(!verify_rrsig(&core, rrset, &key, &sig));
         }
     }
 
@@ -195,18 +214,23 @@ mod tests {
 
     #[test]
     fn valid_ed25519_signature_verifies() {
-        let signer = KeyPair::from_seed([1u8; 32]);
+        let signer = KeyPair::from_seed(&[1u8; 32]);
         let core = sample_core();
         let rrset = b"\x03www\x07example\x03com\x00\x00\x01\x00\x01".to_vec();
         let mut signing_input = core.canonical_bytes();
         signing_input.extend_from_slice(&rrset);
         let sig = signer.sign(&signing_input);
-        assert!(verify_rrsig(&core, &rrset, &signer.public().0, &sig.0));
+        assert!(verify_rrsig(
+            &core,
+            &rrset,
+            signer.public().as_bytes(),
+            &sig.0
+        ));
     }
 
     #[test]
     fn tampered_rrset_rejects_signature() {
-        let signer = KeyPair::from_seed([1u8; 32]);
+        let signer = KeyPair::from_seed(&[1u8; 32]);
         let core = sample_core();
         let rrset = b"payload".to_vec();
         let mut signing_input = core.canonical_bytes();
@@ -214,12 +238,17 @@ mod tests {
         let sig = signer.sign(&signing_input);
         let mut tampered = rrset.clone();
         tampered[0] ^= 0xFF;
-        assert!(!verify_rrsig(&core, &tampered, &signer.public().0, &sig.0));
+        assert!(!verify_rrsig(
+            &core,
+            &tampered,
+            signer.public().as_bytes(),
+            &sig.0
+        ));
     }
 
     #[test]
     fn ed448_algorithm_is_not_yet_supported() {
-        let signer = KeyPair::from_seed([1u8; 32]);
+        let signer = KeyPair::from_seed(&[1u8; 32]);
         let mut core = sample_core();
         core.algorithm = DnssecAlgorithm::Ed448;
         let rrset = b"payload".to_vec();
@@ -228,7 +257,12 @@ mod tests {
         let sig = signer.sign(&signing_input);
         // Even a technically valid Ed25519 signature is rejected because
         // Ed448 verification is not implemented.
-        assert!(!verify_rrsig(&core, &rrset, &signer.public().0, &sig.0));
+        assert!(!verify_rrsig(
+            &core,
+            &rrset,
+            signer.public().as_bytes(),
+            &sig.0
+        ));
     }
 
     #[test]
@@ -245,13 +279,18 @@ mod tests {
 
     #[test]
     fn wrong_key_material_rejects_signature() {
-        let signer = KeyPair::from_seed([1u8; 32]);
-        let other = KeyPair::from_seed([2u8; 32]);
+        let signer = KeyPair::from_seed(&[1u8; 32]);
+        let other = KeyPair::from_seed(&[2u8; 32]);
         let core = sample_core();
         let rrset = b"payload".to_vec();
         let mut signing_input = core.canonical_bytes();
         signing_input.extend_from_slice(&rrset);
         let sig = signer.sign(&signing_input);
-        assert!(!verify_rrsig(&core, &rrset, &other.public().0, &sig.0));
+        assert!(!verify_rrsig(
+            &core,
+            &rrset,
+            other.public().as_bytes(),
+            &sig.0
+        ));
     }
 }
